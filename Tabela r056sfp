@@ -1,0 +1,54 @@
+USE [VETORH_PRD]
+GO
+
+/****** Object:  Table [dbo].[r056sfp]    Script Date: 11/26/2026 8:40:20 AM ******/
+SET ANSI_NULLS ON
+GO
+
+SET QUOTED_IDENTIFIER ON
+GO
+
+CREATE TABLE [dbo].[r056sfp](
+	[numemp] [smallint] NOT NULL,
+	[cmpref] [datetime] NOT NULL,
+	[codcal] [int] NOT NULL,
+	[tipcol] [smallint] NOT NULL,
+	[numcad] [int] NOT NULL,
+	[basfgt] [numeric](11, 2) NULL,
+	[valfgt] [numeric](11, 2) NULL,
+	[valafg] [numeric](11, 2) NULL,
+	[basf13] [numeric](11, 2) NULL,
+	[valf13] [numeric](11, 2) NULL,
+	[vala13] [numeric](11, 2) NULL,
+	[basins] [numeric](11, 2) NULL,
+	[valins] [numeric](11, 2) NULL,
+	[basi13] [numeric](11, 2) NULL,
+	[vali13] [numeric](11, 2) NULL,
+	[basinp] [numeric](11, 2) NULL,
+	[valmat] [numeric](11, 2) NULL,
+	[valm13] [numeric](11, 2) NULL,
+	[valfam] [numeric](11, 2) NULL,
+	[fgtant] [varchar](1) NULL,
+	[fil13s] [int] NULL,
+	[basavi] [numeric](11, 2) NULL,
+	[basa13] [numeric](11, 2) NULL,
+	[bafavi] [numeric](11, 2) NULL,
+	[bafa13] [numeric](11, 2) NULL,
+	[cmp13s] [varchar](1) NULL,
+	[cmpau1] [numeric](11, 2) NULL,
+	[cmpau2] [numeric](11, 2) NULL,
+ CONSTRAINT [cp_r056sfp] PRIMARY KEY CLUSTERED 
+(
+	[numemp] ASC,
+	[cmpref] ASC,
+	[codcal] ASC,
+	[tipcol] ASC,
+	[numcad] ASC
+)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, IGNORE_DUP_KEY = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [PRIMARY]
+) ON [PRIMARY]
+GO
+
+ALTER TABLE [dbo].[r056sfp] SET (LOCK_ESCALATION = DISABLE)
+GO
+
+
