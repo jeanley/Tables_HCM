@@ -1,0 +1,46 @@
+USE [VETORH_PRD]
+GO
+
+/****** Object:  Table [dbo].[r006hor]    Script Date: 11/27/2026 1:23:46 PM ******/
+SET ANSI_NULLS ON
+GO
+
+SET QUOTED_IDENTIFIER ON
+GO
+
+CREATE TABLE [dbo].[r006hor](
+	[codesc] [int] NOT NULL,
+	[seqreg] [smallint] NOT NULL,
+	[codhor] [int] NULL,
+	[horbu1] [int] NULL,
+	[horbu2] [int] NULL,
+	[horbu3] [int] NULL,
+	[horbu4] [int] NULL,
+	[horbu5] [int] NULL,
+	[hordup] [int] NULL,
+ CONSTRAINT [cp_r006hor] PRIMARY KEY CLUSTERED 
+(
+	[codesc] ASC,
+	[seqreg] ASC
+)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, IGNORE_DUP_KEY = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [PRIMARY]
+) ON [PRIMARY]
+GO
+
+ALTER TABLE [dbo].[r006hor] SET (LOCK_ESCALATION = DISABLE)
+GO
+
+ALTER TABLE [dbo].[r006hor]  WITH CHECK ADD  CONSTRAINT [ir_r006hor_000] FOREIGN KEY([codesc])
+REFERENCES [dbo].[r006esc] ([codesc])
+GO
+
+ALTER TABLE [dbo].[r006hor] CHECK CONSTRAINT [ir_r006hor_000]
+GO
+
+ALTER TABLE [dbo].[r006hor]  WITH CHECK ADD  CONSTRAINT [ir_r006hor_002] FOREIGN KEY([codhor])
+REFERENCES [dbo].[r004hor] ([codhor])
+GO
+
+ALTER TABLE [dbo].[r006hor] CHECK CONSTRAINT [ir_r006hor_002]
+GO
+
+
