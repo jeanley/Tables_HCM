@@ -1,0 +1,52 @@
+USE [VETORH_PRD]
+GO
+
+/****** Object:  Table [dbo].[r004hor]    Script Date: 11/27/2026 1:22:40 PM ******/
+SET ANSI_NULLS ON
+GO
+
+SET QUOTED_IDENTIFIER ON
+GO
+
+CREATE TABLE [dbo].[r004hor](
+	[codhor] [int] NOT NULL,
+	[deshor] [varchar](30) NULL,
+	[tabest] [smallint] NULL,
+	[turhor] [smallint] NULL,
+	[jorhor] [varchar](1) NULL,
+	[sepjor] [int] NULL,
+	[fatred] [int] NULL,
+	[lieref] [int] NULL,
+	[toeens] [int] NULL,
+	[toeref] [int] NULL,
+	[tofhor] [int] NULL,
+	[tofens] [int] NULL,
+	[tofref] [int] NULL,
+	[tiphor] [smallint] NULL,
+	[crfmov] [smallint] NULL,
+	[hddprd] [bigint] NULL,
+	[hortrb] [int] NULL,
+	[codsin] [smallint] NULL,
+	[horext] [int] NULL,
+	[hornot] [int] NULL,
+	[extadi] [varchar](1) NULL,
+	[toehor] [int] NULL,
+	[calfal] [smallint] NULL,
+	[jorace] [smallint] NULL,
+	[fleeso] [varchar](1) NULL,
+	[tipint] [smallint] NULL,
+	[calint] [varchar](1) NULL,
+	[iniind] [int] NULL,
+	[fimind] [int] NULL,
+	[usu_codhor] [int] NULL,
+ CONSTRAINT [cp_r004hor] PRIMARY KEY CLUSTERED 
+(
+	[codhor] ASC
+)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, IGNORE_DUP_KEY = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [PRIMARY]
+) ON [PRIMARY]
+GO
+
+ALTER TABLE [dbo].[r004hor] SET (LOCK_ESCALATION = DISABLE)
+GO
+
+
