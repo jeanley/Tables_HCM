@@ -1,0 +1,67 @@
+USE [VETORH_PRD]
+GO
+
+/****** Object:  Table [dbo].[r006esc]    Script Date: 11/27/2026 1:03:57 PM ******/
+SET ANSI_NULLS ON
+GO
+
+SET QUOTED_IDENTIFIER ON
+GO
+
+CREATE TABLE [dbo].[r006esc](
+	[codesc] [int] NOT NULL,
+	[nomesc] [varchar](30) NULL,
+	[tabest] [smallint] NULL,
+	[claesc] [smallint] NULL,
+	[hordsr] [bigint] NULL,
+	[horsem] [bigint] NULL,
+	[hormes] [bigint] NULL,
+	[limba1] [bigint] NULL,
+	[limba2] [bigint] NULL,
+	[tipfer] [varchar](1) NULL,
+	[tabfer] [smallint] NULL,
+	[ferofi] [smallint] NULL,
+	[marfol] [smallint] NULL,
+	[sepfol] [bigint] NULL,
+	[prjdfo] [smallint] NULL,
+	[coddfa] [smallint] NULL,
+	[tipesc] [varchar](1) NULL,
+	[tipbus] [smallint] NULL,
+	[turesc] [smallint] NULL,
+	[verint] [varchar](1) NULL,
+	[codprm] [int] NULL,
+	[prmfer] [int] NULL,
+	[prmsab] [int] NULL,
+	[prmdom] [int] NULL,
+	[desrev] [varchar](30) NULL,
+	[codhdi] [smallint] NULL,
+	[hortrb] [int] NULL,
+	[horfol] [int] NULL,
+	[hordup] [int] NULL,
+	[tratrb] [varchar](1) NULL,
+	[tipjor] [smallint] NULL,
+	[tipjos] [smallint] NULL,
+	[desjor] [varchar](100) NULL,
+	[pagepf] [varchar](1) NULL,
+	[escnot] [varchar](1) NULL,
+	[dessim] [varchar](999) NULL,
+	[usu_nomcom] [varchar](200) NULL,
+	[cmpau1] [bigint] NULL,
+	[cmpau2] [bigint] NULL,
+	[cmpau3] [bigint] NULL,
+	[cmpau4] [bigint] NULL,
+	[cmpau5] [int] NULL,
+	[cmpau6] [datetime] NULL,
+	[cmpau7] [varchar](1) NULL,
+	[cmpau8] [varchar](50) NULL,
+ CONSTRAINT [cp_r006esc] PRIMARY KEY CLUSTERED 
+(
+	[codesc] ASC
+)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, IGNORE_DUP_KEY = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [PRIMARY]
+) ON [PRIMARY]
+GO
+
+ALTER TABLE [dbo].[r006esc] SET (LOCK_ESCALATION = DISABLE)
+GO
+
+
