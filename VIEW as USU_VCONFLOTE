@@ -1,523 +1,398 @@
-/* ==========================================================================  
-   VIEW: USU_VCONFLOTE  —  Conferência do Lote Contábil x Ficha Financeira  
-   Cliente: Marista Brasil (ABEC/SOME/UBEE/UNBEC)  
-  
-   HISTÓRICO  
-   2026-09-10  Versão base (repositório Tables_HCM).  
-   2026-11-16  - Excluídos da análise os cálculos com TIPCAL 91 e 93  
-                 (R044CAL), tanto no lote quanto na ficha financeira.  
-               - Nova crítica: CODRAT do R048CTB ligado ao R018CCU com  
-                 USU_TIPINF = 'M' e USU_CCULEG vazio →  
-                 "Falta CR do Legado no Centro de Custo MB".  
-                 Novas colunas: FlagSemCRLegado, CCUsSemCRLegado.  
-   2026-12-01  - Crítica "sem lançamento no lote" passa a ser por CLC:  
-                 CLC vinculado ao evento (R008EVC.CODCLC) que existe na  
-                 ficha financeira (R046FFR) e não existe no lote (R048CTB)  
-                 para o mesmo colaborador/CODCAL.  
-                 Novas colunas: CLCsSemLoteContabil, QtdCLCsSemLote,  
-                 ValorCLCsSemLote.  
-               - Removida a crítica "CODCAL no Lote sem Ficha Financeira"  
-                 (CLC só no lote pode ser provisão ou CLC > 1200).  
-                 FlagSemFichaFinanceira mantida na view, sempre 0.  
-               - Nova crítica de valor por CLC: soma do VALEVE da ficha x  
-                 soma do VALLAN de todas as linhas do lote (rateios  
-                 incluídos), por colaborador/CODCAL/CLC. Tolerância 0,01.  
-                 Lote com conta única: só o lado débito entra na soma.  
-                 Novas colunas: FlagValorCLCDivergente,  
-                 DetalheCLCsValorDivergente, QtdCLCsValorDivergente,  
-                 ValorFichaCLCsDivergentes, ValorLoteCLCsDivergentes,  
-                 DifValorCLCs.  
-   ========================================================================== */  
-CREATE   VIEW dbo.USU_VCONFLOTE3 AS WITH  
-LoteAgg AS (  
-    SELECT  
-        A.NUMEMP, A.CODFIL, A.CODCAL, A.DATLAN, A.TIPCOL, A.NUMCAD,  
-        DATEFROMPARTS(YEAR(CAL.PERREF), MONTH(CAL.PERREF), 1)          AS Competencia,  
-        COUNT(*)                                                       AS QtdLancamentos,  
-        SUM(A.VALLAN)                                                  AS ValorTotalLote,  
-        SUM(CASE WHEN A.DEBCRE = 'D' THEN A.VALLAN ELSE 0 END)         AS TotalDebito,  
-        SUM(CASE WHEN A.DEBCRE = 'C' THEN A.VALLAN * -1 ELSE 0 END)    AS TotalCredito,  
-  
-        MAX(CASE WHEN A.CONDEB IS NOT NULL AND LTRIM(RTRIM(A.CONDEB)) <> ''  
-                  AND A.CONCRE IS NOT NULL AND LTRIM(RTRIM(A.CONCRE)) <> ''  
-                 THEN 1 ELSE 0 END)                                     AS TemModeloDuplaConta,  
-  
-        COUNT(CASE WHEN (CASE WHEN A.CONDEB IS NOT NULL AND LTRIM(RTRIM(A.CONDEB))<>'' THEN 1 ELSE 0 END)  
-                      <> (CASE WHEN A.CONCRE IS NOT NULL AND LTRIM(RTRIM(A.CONCRE))<>'' THEN 1 ELSE 0 END)  
-                  THEN 1 END)                                           AS QtdLinhasContaUnica,  
-        STRING_AGG(  
-            CASE WHEN (CASE WHEN A.CONDEB IS NOT NULL AND LTRIM(RTRIM(A.CONDEB))<>'' THEN 1 ELSE 0 END)  
-                    <> (CASE WHEN A.CONCRE IS NOT NULL AND LTRIM(RTRIM(A.CONCRE))<>'' THEN 1 ELSE 0 END)  
-                 THEN CAST(A.CODCLC AS VARCHAR(10)) END  
-        , ', ')                                                         AS CLCsContaIncompleta  
-    FROM dbo.R048CTB A  
-    JOIN dbo.R044CAL CAL  
-        ON CAL.NUMEMP = A.NUMEMP AND CAL.CODCAL = A.CODCAL  
-       AND CAL.TIPCAL NOT IN (91, 93)  
-    WHERE A.CONGER = '0'  
-      AND A.DATLAN >= '2025-08-01'  
-      AND EXISTS (  
-            SELECT 1 FROM dbo.R048CLC B  
-            WHERE B.TABEVE = A.TABEVE AND B.CODCLC = A.CODCLC  
-          )  
-    GROUP BY A.NUMEMP, A.CODFIL, A.CODCAL, A.DATLAN, A.TIPCOL, A.NUMCAD,  
-             DATEFROMPARTS(YEAR(CAL.PERREF), MONTH(CAL.PERREF), 1)  
+CREATE VIEW USU_VCONFLOTE AS WITH  
+Corte AS (  
+    SELECT DATEADD(MONTH, -3, DATEFROMPARTS(YEAR(GETDATE()), MONTH(GETDATE()), 1)) AS DataCorte  
+),  
+CalcAlvo AS (  
+    SELECT CAL.NUMEMP, CAL.CODCAL,  
+           CASE WHEN CAL.TIPCAL = 11  
+                THEN DATEFROMPARTS(YEAR(CAL.PERREF), MONTH(CAL.PERREF), 1)  
+                ELSE DATEFROMPARTS(YEAR(CAL.DATPAG), MONTH(CAL.DATPAG), 1)  
+           END                                                         AS Competencia  
+    FROM dbo.R044CAL CAL  
+    CROSS JOIN Corte K  
+    WHERE CAL.TIPCAL NOT IN (91, 93)  
+      AND (CAL.PERREF >= K.DataCorte OR CAL.DATPAG >= K.DataCorte)  
+),  
+ClcCadastrado AS (  
+    SELECT DISTINCT TABEVE, CODCLC  
+    FROM dbo.R048CLC  
 ),  
   
--- CLCs presentes no lote, por colaborador/cálculo  
+-- ===================================================================  
+-- LOTE (R048CTB): leitura única, agrupada por colaborador/cálculo/CLC/rateio  
+-- An = 1: linha analisada nas críticas do lote (CONGER = '0' e CLC no R048CLC)  
+-- ===================================================================  
+LoteRat AS (  
+    SELECT  
+        A.NUMEMP, A.TIPCOL, A.NUMCAD, A.CODCAL, C.Competencia, A.CODCLC, A.CODRAT,  
+        MAX(CASE WHEN X.An = 1 THEN A.CODFIL END)                      AS CodfilA,  
+        MAX(CASE WHEN X.An = 1 THEN A.DATLAN END)                      AS DatlanA,  
+        SUM(X.An)                                                      AS QtdA,  
+        SUM(CASE WHEN X.An = 1 THEN A.VALLAN ELSE 0 END)               AS ValorA,  
+        SUM(CASE WHEN X.An = 1 AND A.DEBCRE = 'D' THEN A.VALLAN ELSE 0 END)      AS DebA,  
+        SUM(CASE WHEN X.An = 1 AND A.DEBCRE = 'C' THEN A.VALLAN * -1 ELSE 0 END) AS CredA,  
+        MAX(CASE WHEN X.An = 1 THEN X.Dupla ELSE 0 END)                AS DuplaA,  
+        SUM(CASE WHEN X.An = 1 THEN X.Unica ELSE 0 END)                AS UnicaA,  
+        SUM(CASE WHEN X.Dupla = 1 THEN A.VALLAN ELSE 0 END)            AS ValorDupla,  
+        SUM(CASE WHEN X.Dupla = 0 AND A.DEBCRE = 'D' THEN A.VALLAN ELSE 0 END) AS ValorUnicaD,  
+        SUM(CASE WHEN X.Dupla = 0 AND A.DEBCRE = 'C' THEN A.VALLAN ELSE 0 END) AS ValorUnicaC,  
+        SUM(CASE WHEN X.Dupla = 0 AND ISNULL(A.DEBCRE, '') NOT IN ('D', 'C')  
+                 THEN A.VALLAN ELSE 0 END)                             AS ValorOutros,  
+        MAX(CASE WHEN X.An = 1 AND CCU.USU_TIPINF = 'M'  
+                  AND (CCU.USU_CCULEG IS NULL OR LTRIM(RTRIM(CCU.USU_CCULEG)) = '')  
+                 THEN 1 ELSE 0 END)                                    AS Legado  
+    FROM dbo.R048CTB A  
+    JOIN CalcAlvo C  
+        ON C.NUMEMP = A.NUMEMP AND C.CODCAL = A.CODCAL  
+    LEFT JOIN ClcCadastrado CC  
+        ON CC.TABEVE = A.TABEVE AND CC.CODCLC = A.CODCLC  
+    LEFT JOIN dbo.R018CCU CCU  
+        ON CCU.NUMEMP = A.NUMEMP AND CCU.CODCCU = CAST(A.CODRAT AS VARCHAR(18))  
+    CROSS APPLY (  
+        SELECT  
+            CASE WHEN A.CONGER = '0' AND CC.CODCLC IS NOT NULL THEN 1 ELSE 0 END AS An,  
+            CASE WHEN A.CONDEB IS NOT NULL AND LTRIM(RTRIM(A.CONDEB)) <> ''  
+                  AND A.CONCRE IS NOT NULL AND LTRIM(RTRIM(A.CONCRE)) <> ''  
+                 THEN 1 ELSE 0 END                                     AS Dupla,  
+            CASE WHEN (CASE WHEN A.CONDEB IS NOT NULL AND LTRIM(RTRIM(A.CONDEB)) <> '' THEN 1 ELSE 0 END)  
+                   <> (CASE WHEN A.CONCRE IS NOT NULL AND LTRIM(RTRIM(A.CONCRE)) <> '' THEN 1 ELSE 0 END)  
+                 THEN 1 ELSE 0 END                                     AS Unica  
+    ) X  
+    GROUP BY A.NUMEMP, A.TIPCOL, A.NUMCAD, A.CODCAL, C.Competencia, A.CODCLC, A.CODRAT  
+),  
+-- marca 1 ocorrência por rateio, para a lista de CCU sem CR do Legado não repetir  
+LoteRatN AS (  
+    SELECT R.*,  
+           ROW_NUMBER() OVER (PARTITION BY R.NUMEMP, R.TIPCOL, R.NUMCAD, R.CODCAL, R.CODRAT  
+                              ORDER BY R.Legado DESC, R.CODCLC)        AS RnRat  
+    FROM LoteRat R  
+),  
+-- lote por CLC  
 LoteCLC AS (  
     SELECT  
-        A.NUMEMP, A.TIPCOL, A.NUMCAD, A.CODCAL, A.CODCLC,  
-        -- conta dupla (débito e crédito na mesma linha): conta a linha uma vez  
-        -- conta única (uma linha D e outra C): conta só o lado débito  
-        SUM(CASE  
-                WHEN A.CONDEB IS NOT NULL AND LTRIM(RTRIM(A.CONDEB)) <> ''  
-                 AND A.CONCRE IS NOT NULL AND LTRIM(RTRIM(A.CONCRE)) <> ''  
-                    THEN A.VALLAN  
-                WHEN A.DEBCRE = 'D' THEN A.VALLAN  
-                ELSE 0  
-            END)                                                       AS ValorLoteCLC  
-    FROM dbo.R048CTB A  
-    JOIN dbo.R044CAL CAL  
-        ON CAL.NUMEMP = A.NUMEMP AND CAL.CODCAL = A.CODCAL  
-       AND CAL.TIPCAL NOT IN (91, 93)  
-    WHERE A.CONGER = '0'  
-      AND A.DATLAN >= '2025-08-01'  
-      AND EXISTS (  
-            SELECT 1 FROM dbo.R048CLC B  
-            WHERE B.TABEVE = A.TABEVE AND B.CODCLC = A.CODCLC  
-          )  
-    GROUP BY A.NUMEMP, A.TIPCOL, A.NUMCAD, A.CODCAL, A.CODCLC  
-),  
-LoteCodcal AS (  
-    SELECT DISTINCT NUMEMP, TIPCOL, NUMCAD, CODCAL  
-    FROM LoteCLC  
+        NUMEMP, TIPCOL, NUMCAD, CODCAL, Competencia, CODCLC,  
+        MAX(CodfilA)                                  AS CodfilA,  
+        MAX(DatlanA)                                                   AS DatlanA,  
+        SUM(QtdA)                                                      AS QtdA,  
+        SUM(ValorA)                                                    AS ValorA,  
+        SUM(DebA)                                                      AS DebA,  
+        SUM(CredA)                                                     AS CredA,  
+        MAX(DuplaA)                                                    AS DuplaA,  
+        SUM(UnicaA)                                                    AS UnicaA,  
+        -- valor do CLC (todas as linhas): conta dupla 1x; conta única só um lado (o maior)  
+        SUM(ValorDupla) + SUM(ValorOutros)  
+          + CASE WHEN SUM(ValorUnicaD) >= SUM(ValorUnicaC)  
+                 THEN SUM(ValorUnicaD) ELSE SUM(ValorUnicaC) END       AS ValorLoteCLC,  
+        STRING_AGG(CASE WHEN Legado = 1 AND RnRat = 1  
+                        THEN CAST(CODRAT AS VARCHAR(MAX)) END, ', ')  
+            WITHIN GROUP (ORDER BY CODRAT)                             AS LegCCUs  
+    FROM LoteRatN  
+    GROUP BY NUMEMP, TIPCOL, NUMCAD, CODCAL, Competencia, CODCLC  
 ),  
   
-  
-FichaAgg AS (  
+-- ===================================================================  
+-- FICHA (R046FFR): leitura única, por colaborador/cálculo/evento  
+-- ===================================================================  
+CCUEmpresa AS (  
+    SELECT NUMEMP, COUNT(DISTINCT CODCCU)                              AS QtdCCU  
+    FROM dbo.R174CND  
+    GROUP BY NUMEMP  
+),  
+ClcConta AS (  
     SELECT  
-        F.NUMEMP, F.TIPCOL, F.NUMCAD, F.CODCAL,  
-        DATEFROMPARTS(YEAR(CAL.PERREF), MONTH(CAL.PERREF), 1)          AS Competencia,  
-        SUM(F.VALEVE)                                                  AS ValorTotalFicha,  
-        SUM(CASE  
-                WHEN EV.TIPEVE IN (1,2) THEN F.VALEVE  
-                WHEN EV.TIPEVE = 3 THEN -F.VALEVE  
-                ELSE 0  
-            END)                                                       AS ValorLiquidoFicha,  
-        COUNT(*)                                                       AS QtdEventosFicha,  
-        MAX(CASE WHEN EV.TIPEVE IS NULL OR EV.TIPEVE <> 4 THEN 1 ELSE 0 END) AS TemEventoContabilizavel  
-    FROM dbo.R046FFR F  
-    JOIN dbo.R044CAL CAL  
-        ON CAL.NUMEMP = F.NUMEMP AND CAL.CODCAL = F.CODCAL  
-       AND CAL.TIPCAL NOT IN (91, 93)  
-    LEFT JOIN dbo.R008EVC EV  
-        ON EV.CODEVE = F.CODEVE AND EV.CODTAB = 100  
-    WHERE CAL.PERREF >= '2025-08-01'  
-    GROUP BY F.NUMEMP, F.TIPCOL, F.NUMCAD, F.CODCAL,  
-             DATEFROMPARTS(YEAR(CAL.PERREF), MONTH(CAL.PERREF), 1)  
+        NUMEMP, CODCLC,  
+        COUNT(DISTINCT CASE WHEN CODCON IS NOT NULL AND LTRIM(RTRIM(CODCON)) <> ''  
+                            THEN CODCCU END)                           AS QtdCCUComConta,  
+        MAX(CASE WHEN CODCON IS NULL OR LTRIM(RTRIM(CODCON)) = ''  
+                 THEN 1 ELSE 0 END)                                    AS TemContaVazia  
+    FROM dbo.R174CND  
+    WHERE TABEVE = 100  
+    GROUP BY NUMEMP, CODCLC  
 ),  
-  
--- CLCs vinculados ao cadastro de evento (R008EVC.CODCLC) com valor na ficha  
+FichaEv AS (  
+    SELECT  
+        F.NUMEMP, F.TIPCOL, F.NUMCAD, F.CODCAL, C.Competencia, F.CODEVE,  
+        SUM(F.VALEVE)                                                  AS VALEVE  
+    FROM dbo.R046FFR F  
+    JOIN CalcAlvo C  
+        ON C.NUMEMP = F.NUMEMP AND C.CODCAL = F.CODCAL  
+    GROUP BY F.NUMEMP, F.TIPCOL, F.NUMCAD, F.CODCAL, C.Competencia, F.CODEVE  
+),  
+FichaEvX AS (  
+    SELECT  
+        FE.NUMEMP, FE.TIPCOL, FE.NUMCAD, FE.CODCAL, FE.Competencia, FE.CODEVE, FE.VALEVE,  
+        EV.DESEVE, EV.TIPEVE,  
+        ISNULL(EV.CODCLC, 0)                                           AS CLC,  
+        CASE WHEN EV.TIPEVE IN (1, 3) AND FE.CODEVE <> 2454  
+              AND (   EV.CODCLC IS NULL OR EV.CODCLC = 0  
+                   OR CE.NUMEMP IS NULL  
+                   OR CT.NUMEMP IS NULL  
+                   OR CT.QtdCCUComConta < CE.QtdCCU  
+                   OR CT.TemContaVazia = 1)  
+             THEN 1 ELSE 0 END                                         AS SemConta  
+    FROM FichaEv FE  
+    LEFT JOIN dbo.R008EVC EV  
+        ON EV.CODEVE = FE.CODEVE AND EV.CODTAB = 100  
+    LEFT JOIN CCUEmpresa CE ON CE.NUMEMP = FE.NUMEMP  
+    LEFT JOIN ClcConta CT   ON CT.NUMEMP = FE.NUMEMP AND CT.CODCLC = EV.CODCLC  
+),  
+-- ficha por CLC (CLC = 0 agrupa os eventos sem CLC no cadastro)  
 FichaCLC AS (  
     SELECT  
-        F.NUMEMP, F.TIPCOL, F.NUMCAD, F.CODCAL,  
-        DATEFROMPARTS(YEAR(CAL.PERREF), MONTH(CAL.PERREF), 1)          AS Competencia,  
-        EV.CODCLC,  
-        SUM(F.VALEVE)                                                  AS ValorCLC  
-    FROM dbo.R046FFR F  
-    JOIN dbo.R044CAL CAL  
-        ON CAL.NUMEMP = F.NUMEMP AND CAL.CODCAL = F.CODCAL  
-       AND CAL.TIPCAL NOT IN (91, 93)  
-    JOIN dbo.R008EVC EV  
-        ON EV.CODEVE = F.CODEVE AND EV.CODTAB = 100  
-       AND EV.TIPEVE <> 4  
-       AND EV.CODCLC IS NOT NULL AND EV.CODCLC <> 0  
-    WHERE CAL.PERREF >= '2025-08-01'  
-    GROUP BY F.NUMEMP, F.TIPCOL, F.NUMCAD, F.CODCAL,  
-             DATEFROMPARTS(YEAR(CAL.PERREF), MONTH(CAL.PERREF), 1), EV.CODCLC  
-    HAVING SUM(F.VALEVE) <> 0  
+        NUMEMP, TIPCOL, NUMCAD, CODCAL, Competencia, CLC,  
+        SUM(VALEVE)                                                    AS ValorTotal,  
+        SUM(CASE WHEN TIPEVE IN (1,2) THEN VALEVE  
+                 WHEN TIPEVE = 3      THEN -VALEVE ELSE 0 END)         AS ValorLiquido,  
+        SUM(CASE WHEN CLC <> 0 AND VALEVE <> 0 THEN VALEVE ELSE 0 END) AS ValorCLC,  
+        SUM(CASE WHEN CLC <> 0 AND VALEVE <> 0 THEN 1 ELSE 0 END)      AS QtdEvCLC,  
+        STRING_AGG(CASE WHEN CLC <> 0 AND VALEVE <> 0  
+                        THEN CAST(CONCAT('Evt ', CODEVE, ' - ', DESEVE, ' (CLC ', CLC, '): ',  
+                             REPLACE(CAST(CAST(VALEVE AS DECIMAL(18,2)) AS VARCHAR(30)), '.', ','))  
+                             AS VARCHAR(MAX)) END, ' | ')  
+            WITHIN GROUP (ORDER BY CODEVE)                             AS DetEventos,  
+        STRING_AGG(CASE WHEN SemConta = 1  
+                        THEN CAST(CONCAT('Evt ', CODEVE, ' - ', DESEVE,  
+                             CASE WHEN CLC = 0 THEN ' (sem CODCLC)'  
+                                  ELSE CONCAT(' (CLC ', CLC, ' sem conta)') END)  
+                             AS VARCHAR(MAX)) END, ' | ')  
+            WITHIN GROUP (ORDER BY CODEVE)                             AS DetSemConta  
+    FROM FichaEvX  
+    GROUP BY NUMEMP, TIPCOL, NUMCAD, CODCAL, Competencia, CLC  
 ),  
   
--- CLC da ficha que não existe no lote para o mesmo colaborador/CODCAL  
-FichaSemLoteAgg AS (  
+-- ===================================================================  
+-- FICHA x LOTE por CLC (um único FULL JOIN)  
+-- ===================================================================  
+Comb AS (  
     SELECT  
-        FC.NUMEMP, FC.TIPCOL, FC.NUMCAD, FC.CODCAL, FC.Competencia,  
-        STRING_AGG(CAST(FC.CODCLC AS VARCHAR(MAX)), ', ')  
-            WITHIN GROUP (ORDER BY FC.CODCLC)                          AS CLCsSemLoteContabil,  
-        COUNT(*)                                                       AS QtdCLCsSemLote,  
-        SUM(FC.ValorCLC)                                               AS ValorCLCsSemLote  
-    FROM FichaCLC FC  
-    WHERE NOT EXISTS (  
-            SELECT 1 FROM LoteCLC LC  
-            WHERE LC.NUMEMP = FC.NUMEMP AND LC.TIPCOL = FC.TIPCOL  
-              AND LC.NUMCAD = FC.NUMCAD AND LC.CODCAL = FC.CODCAL  
-              AND LC.CODCLC = FC.CODCLC  
-          )  
-    GROUP BY FC.NUMEMP, FC.TIPCOL, FC.NUMCAD, FC.CODCAL, FC.Competencia  
+        COALESCE(F.NUMEMP, L.NUMEMP)                                   AS NUMEMP,  
+        COALESCE(F.TIPCOL, L.TIPCOL)                                   AS TIPCOL,  
+        COALESCE(F.NUMCAD, L.NUMCAD)                                   AS NUMCAD,  
+        COALESCE(F.CODCAL, L.CODCAL)                                   AS CODCAL,  
+        COALESCE(F.Competencia, L.Competencia)                         AS Competencia,  
+        COALESCE(F.CLC, L.CODCLC)                                      AS CLC,  
+        L.CodfilA, L.DatlanA, L.QtdA, L.ValorA, L.DebA, L.CredA, L.DuplaA, L.UnicaA,  
+        L.ValorLoteCLC, L.LegCCUs,  
+        F.ValorTotal, F.ValorLiquido, F.ValorCLC, F.DetEventos, F.DetSemConta,  
+        CASE WHEN F.QtdEvCLC > 0 AND L.NUMEMP IS NULL THEN 1 ELSE 0 END AS SemLote,  
+        CASE WHEN F.QtdEvCLC > 0 AND L.NUMEMP IS NOT NULL  
+              AND ABS(F.ValorCLC - L.ValorLoteCLC) > 0.01  
+             THEN 1 ELSE 0 END                                         AS ValorDiv  
+    FROM FichaCLC F  
+    FULL OUTER JOIN LoteCLC L  
+        ON L.NUMEMP = F.NUMEMP AND L.TIPCOL = F.TIPCOL AND L.NUMCAD = F.NUMCAD  
+       AND L.CODCAL = F.CODCAL AND L.CODCLC = F.CLC  
 ),  
   
--- CLC presente na ficha e no lote com diferença de valor acima de 0,01  
-ValorDivCLC AS (  
-    SELECT  
-        FC.NUMEMP, FC.TIPCOL, FC.NUMCAD, FC.CODCAL, FC.Competencia, FC.CODCLC,  
-        CAST(FC.ValorCLC AS DECIMAL(18,2))                             AS ValorFicha,  
-        CAST(LC.ValorLoteCLC AS DECIMAL(18,2))                         AS ValorLote,  
-        CAST(FC.ValorCLC - LC.ValorLoteCLC AS DECIMAL(18,2))           AS Diferenca  
-    FROM FichaCLC FC  
-    JOIN LoteCLC LC  
-        ON LC.NUMEMP = FC.NUMEMP AND LC.TIPCOL = FC.TIPCOL  
-       AND LC.NUMCAD = FC.NUMCAD AND LC.CODCAL = FC.CODCAL  
-       AND LC.CODCLC = FC.CODCLC  
-    WHERE ABS(FC.ValorCLC - LC.ValorLoteCLC) > 0.01  
-),  
-ValorDivAgg AS (  
+-- ===================================================================  
+-- 1 linha por colaborador/cálculo  
+-- (todas as STRING_AGG usam a mesma ordenação, exigência do SQL Server)  
+-- ===================================================================  
+Agg AS (  
     SELECT  
         NUMEMP, TIPCOL, NUMCAD, CODCAL, Competencia,  
-        STRING_AGG(  
-            CAST(CONCAT('CLC ', CODCLC,  
-                        ': Ficha ', REPLACE(CAST(ValorFicha AS VARCHAR(30)), '.', ','),  
-                        ' x Lote ', REPLACE(CAST(ValorLote AS VARCHAR(30)), '.', ',')) AS VARCHAR(MAX))  
-        , ' | ') WITHIN GROUP (ORDER BY CODCLC)                        AS DetalheCLCsValorDivergente,  
-        COUNT(*)                                                       AS QtdCLCsValorDivergente,  
-        SUM(ValorFicha)                                                AS ValorFichaCLCsDivergentes,  
-        SUM(ValorLote)                                                 AS ValorLoteCLCsDivergentes,  
-        SUM(Diferenca)                                                 AS DifValorCLCs  
-    FROM ValorDivCLC  
+        MAX(CodfilA)                                                   AS CodfilLote,  
+        MAX(DatlanA)                                                   AS DATLAN,  
+        MAX(CASE WHEN QtdA > 0 THEN 1 ELSE 0 END)                      AS TemLote,  
+        SUM(QtdA)                                                      AS QtdA,  
+        SUM(ValorA)                                                    AS ValorA,  
+        SUM(DebA)                                                      AS DebA,  
+        SUM(CredA)                                                     AS CredA,  
+        MAX(DuplaA)                                                    AS DuplaA,  
+        SUM(UnicaA)                                                    AS UnicaA,  
+        STRING_AGG(CASE WHEN UnicaA > 0 THEN CAST(CLC AS VARCHAR(MAX)) END, ', ')  
+            WITHIN GROUP (ORDER BY CLC)                                AS CLCsIncompletas,  
+        STRING_AGG(LegCCUs, ', ')  
+            WITHIN GROUP (ORDER BY CLC)                                AS CCUsLegado,  
+        SUM(ValorTotal)                                                AS ValorTotalFicha,  
+        SUM(ValorLiquido)                                              AS ValorLiquidoFicha,  
+        SUM(SemLote)                                                   AS QtdCLCsSemLote,  
+        SUM(CASE WHEN SemLote = 1 THEN ValorCLC END)                   AS ValorCLCsSemLote,  
+        STRING_AGG(CASE WHEN SemLote = 1 THEN CAST(CLC AS VARCHAR(MAX)) END, ', ')  
+            WITHIN GROUP (ORDER BY CLC)                                AS CLCsSemLoteContabil,  
+        STRING_AGG(CASE WHEN SemLote = 1 THEN DetEventos END, ' | ')  
+            WITHIN GROUP (ORDER BY CLC)                                AS DetalheEventosSemLote,  
+        SUM(ValorDiv)                                                  AS QtdCLCsValorDivergente,  
+        CAST(SUM(CASE WHEN ValorDiv = 1 THEN ValorCLC END) AS DECIMAL(18,2))     AS ValorFichaCLCsDivergentes,  
+        CAST(SUM(CASE WHEN ValorDiv = 1 THEN ValorLoteCLC END) AS DECIMAL(18,2)) AS ValorLoteCLCsDivergentes,  
+        CAST(SUM(CASE WHEN ValorDiv = 1 THEN ValorCLC - ValorLoteCLC END) AS DECIMAL(18,2)) AS DifValorCLCs,  
+        STRING_AGG(CASE WHEN ValorDiv = 1  
+                        THEN CAST(CONCAT('CLC ', CLC,  
+                             ': Ficha ', REPLACE(CAST(CAST(ValorCLC AS DECIMAL(18,2)) AS VARCHAR(30)), '.', ','),  
+                             ' x Lote ', REPLACE(CAST(CAST(ValorLoteCLC AS DECIMAL(18,2)) AS VARCHAR(30)), '.', ','))  
+                             AS VARCHAR(MAX)) END, ' | ')  
+            WITHIN GROUP (ORDER BY CLC)                                AS DetalheCLCsValorDivergente,  
+        STRING_AGG(DetSemConta, ' | ')  
+            WITHIN GROUP (ORDER BY CLC)                                AS DetalheEventoSemConta  
+    FROM Comb  
     GROUP BY NUMEMP, TIPCOL, NUMCAD, CODCAL, Competencia  
-),  
-  
--- chaves (colaborador/CODCAL) com alguma crítica de CLC entre ficha e lote  
-ConfCLCKeys AS (  
-    SELECT NUMEMP, TIPCOL, NUMCAD, CODCAL, Competencia FROM FichaSemLoteAgg  
-    UNION  
-    SELECT NUMEMP, TIPCOL, NUMCAD, CODCAL, Competencia FROM ValorDivAgg  
+    HAVING MAX(CASE WHEN QtdA > 0 THEN 1 ELSE 0 END) = 1  
+        OR SUM(SemLote) > 0  
+        OR SUM(ValorDiv) > 0  
 ),  
   
 CCCriticaAgg AS (  
     SELECT  
         NUMEMP, TIPCOL, NUMCAD,  
-        MAX(IND_CRITICA_DYNAMICS)               AS FlagCCForaPadrao,  
-        STRING_AGG(ORIGENS_SEM_DYNAMICS, ' | ')  AS DetalheOrigensCC  
+        MAX(IND_CRITICA_DYNAMICS)                                      AS FlagCCForaPadrao,  
+        STRING_AGG(CAST(ORIGENS_SEM_DYNAMICS AS VARCHAR(MAX)), ' | ')  AS DetalheOrigensCC  
     FROM dbo.USU_VCRITICACC  
     GROUP BY NUMEMP, TIPCOL, NUMCAD  
 ),  
-  
 ProvisaoPorCompetencia AS (  
-    SELECT DISTINCT NUMEMP, TIPCOL, NUMCAD, CAST(MESANO AS DATE) AS MesAno  
+    SELECT DISTINCT NUMEMP, TIPCOL, NUMCAD, CAST(MESANO AS DATE)       AS MesAno  
     FROM dbo.R146PRR  
-    WHERE CAST(MESANO AS DATE) >= '2025-08-01'  
+    CROSS JOIN Corte K  
+    -- 1 mês antes do corte: cobre mensal pago no mês seguinte à competência  
+    WHERE MESANO >= DATEADD(MONTH, -1, K.DataCorte)  
 ),  
   
-CCUBase AS (  
-    SELECT DISTINCT NUMEMP, CODCCU  
-    FROM dbo.R174CND  
-),  
-  
-  
-EventosSemConta AS (  
-    SELECT DISTINCT  
-        F.NUMEMP, F.TIPCOL, F.NUMCAD, F.CODCAL,  
-        EV.CODEVE, EV.DESEVE, EV.CODCLC  
-    FROM dbo.R046FFR F  
-    JOIN dbo.R044CAL CAL  
-        ON CAL.NUMEMP = F.NUMEMP AND CAL.CODCAL = F.CODCAL  
-       AND CAL.TIPCAL NOT IN (91, 93)  
-    JOIN dbo.R008EVC EV  
-        ON EV.CODEVE = F.CODEVE AND EV.CODTAB = 100 AND EV.TIPEVE IN (1,3)  
-       AND EV.CODEVE <> 2454  
-    LEFT JOIN CCUBase CB  
-        ON CB.NUMEMP = F.NUMEMP  
-    LEFT JOIN dbo.R174CND R  
-        ON R.NUMEMP = CB.NUMEMP AND R.CODCCU = CB.CODCCU  
-       AND R.CODCLC = EV.CODCLC AND R.TABEVE = 100  
-    WHERE CAL.PERREF >= '2025-08-01'  
-      AND (  
-            EV.CODCLC IS NULL  
-         OR EV.CODCLC = 0  
-         OR R.NUMEMP IS NULL  
-         OR R.CODCON IS NULL OR LTRIM(RTRIM(R.CODCON)) = ''  
-          )  
-),  
-EventosSemContaAgg AS (  
+Final AS (  
     SELECT  
-        NUMEMP, TIPCOL, NUMCAD, CODCAL,  
-        STRING_AGG(  
-            CONCAT('Evt ', CODEVE, ' - ', DESEVE,  
-                   CASE WHEN CODCLC IS NULL OR CODCLC = 0 THEN ' (sem CODCLC)'  
-                        ELSE CONCAT(' (CLC ', CODCLC, ' sem conta)') END)  
-        , ' | ')                                    AS DetalheEventoSemConta  
-    FROM EventosSemConta  
-    GROUP BY NUMEMP, TIPCOL, NUMCAD, CODCAL  
+        A.*,  
+        COALESCE(A.CodfilLote, FUN.CODFIL)                             AS CODFIL,  
+        FUN.NOMFUN, FUN.TIPCON, FUN.DATADM, FUN.SITAFA, FUN.DATAFA,  
+        TPC.valkey                                                     AS DESCR_TIPCON,  
+        AfastComp.SITAFA                                               AS CodSituacaoNaCompetencia,  
+        SITC.DESSIT                                                    AS SituacaoNaCompetencia,  
+        AfastComp.DATAFA                                               AS DataInicioAfastamentoCompetencia,  
+        AfastComp.DATTER                                               AS DataFimAfastamentoCompetencia,  
+        Adm.DiasTrabalhadosComercial,  
+        CC.FlagCCForaPadrao, CC.DetalheOrigensCC,  
+        CASE WHEN A.TemLote = 1 AND A.DuplaA = 1 AND A.UnicaA > 0  
+             THEN 1 ELSE 0 END                                         AS FlagContaIncompleta,  
+        CASE WHEN A.TemLote = 1 AND A.DuplaA = 0  
+              AND ISNULL(A.CredA, 0) <> (ISNULL(A.DebA, 0) * -1)  
+             THEN 1 ELSE 0 END                                         AS FlagDifDebCred,  
+        CASE WHEN PR.NUMEMP IS NULL AND Exc.ExcecaoProvisao = 0  
+             THEN 1 ELSE 0 END                                         AS FlagSemProvisao,  
+        CASE WHEN A.DetalheEventoSemConta IS NOT NULL THEN 1 ELSE 0 END AS FlagSemPlanoContas,  
+        CASE WHEN A.CCUsLegado IS NOT NULL THEN 1 ELSE 0 END           AS FlagLegado,  
+        CASE WHEN A.QtdCLCsSemLote > 0 THEN 1 ELSE 0 END               AS FlagSemLote,  
+        CASE WHEN A.QtdCLCsValorDivergente > 0 THEN 1 ELSE 0 END       AS FlagValorDiv,  
+        CASE WHEN A.QtdCLCsSemLote > 0 OR A.QtdCLCsValorDivergente > 0  
+             THEN 1 ELSE 0 END                                         AS TemFicha  
+    FROM Agg A  
+    LEFT JOIN CCCriticaAgg CC  
+        ON CC.NUMEMP = A.NUMEMP AND CC.TIPCOL = A.TIPCOL AND CC.NUMCAD = A.NUMCAD  
+    LEFT JOIN ProvisaoPorCompetencia PR  
+        ON PR.NUMEMP = A.NUMEMP AND PR.TIPCOL = A.TIPCOL AND PR.NUMCAD = A.NUMCAD AND PR.MesAno = A.Competencia  
+    LEFT JOIN dbo.R034FUN FUN  
+        ON FUN.NUMEMP = A.NUMEMP AND FUN.TIPCOL = A.TIPCOL AND FUN.NUMCAD = A.NUMCAD  
+    LEFT JOIN dbo.r996lsf TPC  
+        ON TPC.lstnam = 'ltipcon' AND TPC.keynam = FUN.TIPCON  
+    OUTER APPLY (  
+        SELECT TOP (1) AFA.SITAFA, AFA.DATAFA, AFA.DATTER  
+        FROM dbo.R038AFA AFA  
+        WHERE AFA.NUMEMP = A.NUMEMP AND AFA.TIPCOL = A.TIPCOL AND AFA.NUMCAD = A.NUMCAD  
+          AND AFA.DATAFA <= EOMONTH(A.Competencia)  
+          AND (AFA.DATTER >= A.Competencia OR AFA.DATTER = '1900-12-31')  
+        ORDER BY AFA.DATAFA DESC  
+    ) AfastComp  
+    LEFT JOIN dbo.R010SIT SITC ON SITC.CODSIT = AfastComp.SITAFA  
+    OUTER APPLY (  
+        SELECT CASE WHEN FUN.DATADM >= A.Competencia AND FUN.DATADM <= EOMONTH(A.Competencia)  
+                    THEN 30 - (CASE WHEN DAY(FUN.DATADM) > 30 THEN 30 ELSE DAY(FUN.DATADM) END) + 1  
+               END AS DiasTrabalhadosComercial  
+    ) Adm  
+    OUTER APPLY (  
+        SELECT CASE WHEN (Adm.DiasTrabalhadosComercial IS NOT NULL AND Adm.DiasTrabalhadosComercial < 15)  
+                      OR SITC.DESSIT LIKE N'%AUX%LIO%DOEN%'  
+                      OR SITC.DESSIT LIKE N'%SUSPENS%CONTRAT%'  
+                    THEN 1 ELSE 0 END AS ExcecaoProvisao  
+    ) Exc  
 ),  
   
--- CODRAT do lote cujo centro de custo (R018CCU) é do tipo 'M'  
--- e não possui o CR do Legado (USU_CCULEG) preenchido  
-CCUSemLegado AS (  
-    SELECT DISTINCT  
-        A.NUMEMP, A.CODFIL, A.CODCAL, A.DATLAN, A.TIPCOL, A.NUMCAD,  
-        CCU.CODCCU  
-    FROM dbo.R048CTB A  
-    JOIN dbo.R044CAL CAL  
-        ON CAL.NUMEMP = A.NUMEMP AND CAL.CODCAL = A.CODCAL  
-       AND CAL.TIPCAL NOT IN (91, 93)  
-    JOIN dbo.R018CCU CCU  
-        ON CCU.NUMEMP = A.NUMEMP  
-       AND CCU.CODCCU = CAST(A.CODRAT AS VARCHAR(18))  
-    WHERE A.CONGER = '0'  
-      AND A.DATLAN >= '2025-08-01'  
-      AND EXISTS (  
-            SELECT 1 FROM dbo.R048CLC B  
-            WHERE B.TABEVE = A.TABEVE AND B.CODCLC = A.CODCLC  
-          )  
-      AND CCU.USU_TIPINF = 'M'  
-      AND (CCU.USU_CCULEG IS NULL OR LTRIM(RTRIM(CCU.USU_CCULEG)) = '')  
-),  
-CCUSemLegadoAgg AS (  
+Critica AS (  
     SELECT  
-        NUMEMP, CODFIL, CODCAL, DATLAN, TIPCOL, NUMCAD,  
-        STRING_AGG(CAST(CODCCU AS VARCHAR(MAX)), ', ')  AS CCUsSemCRLegado  
-    FROM CCUSemLegado  
-    GROUP BY NUMEMP, CODFIL, CODCAL, DATLAN, TIPCOL, NUMCAD  
+        F.*,  
+        STUFF(  
+            CASE WHEN F.FlagContaIncompleta = 1  
+                 THEN ',Linha de Lote com Conta Débito/Crédito Incompleta (CLC: ' + ISNULL(F.CLCsIncompletas, '') + ')' ELSE '' END +  
+            CASE WHEN F.FlagDifDebCred = 1  
+                 THEN ',Diferença Débito/Crédito' ELSE '' END +  
+            CASE WHEN ISNULL(F.FlagCCForaPadrao, 0) = 1  
+                 THEN ',Centro de Custo Fora do Padrão' ELSE '' END +  
+            CASE WHEN F.FlagSemProvisao = 1  
+                 THEN CASE WHEN F.CodSituacaoNaCompetencia IS NOT NULL AND F.CodSituacaoNaCompetencia <> 1  
+                           THEN ',Sem Provisão na Competência (Situação: '  
+                                + ISNULL(F.SituacaoNaCompetencia, 'Não Identificada') + ')'  
+                           ELSE ',Sem Provisão na Competência' END  
+                 ELSE '' END +  
+            CASE WHEN F.FlagSemPlanoContas = 1  
+                 THEN ',Evento sem Plano de Contas' ELSE '' END +  
+            CASE WHEN F.FlagLegado = 1  
+                 THEN ',Falta CR do Legado no Centro de Custo MB (CCU: ' + ISNULL(F.CCUsLegado, '') + ')' ELSE '' END +  
+            CASE WHEN F.FlagSemLote = 1  
+                 THEN ',Evento da Ficha sem Lançamento no Lote Contábil (' + ISNULL(F.DetalheEventosSemLote, '') + ')' ELSE '' END +  
+            CASE WHEN F.FlagValorDiv = 1  
+                 THEN ',Valor do CLC divergente entre Ficha e Lote (' + ISNULL(F.DetalheCLCsValorDivergente, '') + ')' ELSE '' END  
+        , 1, 1, '')                                                    AS TipoCritica  
+    FROM Final F  
 )  
   
-  
 SELECT  
-    L.NUMEMP,  
-    CASE L.NUMEMP WHEN 1 THEN 'ABEC' WHEN 2 THEN 'SOME' WHEN 3 THEN 'UBEE' WHEN 4 THEN 'UNBEC'  
-         ELSE CAST(L.NUMEMP AS VARCHAR(10)) END                       AS Mantenedora,  
-    L.CODFIL,  
+    C.NUMEMP,  
+    CAST(CASE C.NUMEMP WHEN 1 THEN 'ABEC' WHEN 2 THEN 'SOME' WHEN 3 THEN 'UBEE' WHEN 4 THEN 'UNBEC'  
+         ELSE CAST(C.NUMEMP AS VARCHAR(10)) END AS VARCHAR(10))        AS Mantenedora,  
+    C.CODFIL,  
     FIL.NOMFIL,  
-    L.CODCAL,  
-    L.Competencia,  
-    L.DATLAN,  
-    L.TIPCOL,  
-    L.NUMCAD,  
-    FUN.NOMFUN,  
-    FUN.TIPCON,  
-    TPC.valkey                                                       AS DESCR_TIPCON,  
-    FUN.DATADM                                                      AS DataAdmissao,  
-    CASE WHEN FUN.SITAFA IN (7,17) AND FUN.DATAFA <= EOMONTH(L.Competencia)  
-         THEN FUN.DATAFA END                                        AS DataDesligamento,  
-    AfastComp.SITAFA                                                 AS CodSituacaoNaCompetencia,  
-    SITC.DESSIT                                                      AS SituacaoNaCompetencia,  
-    AfastComp.DATAFA                                                 AS DataInicioAfastamentoCompetencia,  
-    AfastComp.DATTER                                                 AS DataFimAfastamentoCompetencia,  
-    Adm.DiasTrabalhadosComercial,  
-    L.QtdLancamentos,  
-    L.ValorTotalLote,  
-    L.TotalDebito,  
-    L.TotalCredito,  
-    L.TemModeloDuplaConta,  
-    L.CLCsContaIncompleta,  
-  
-    CASE WHEN L.TemModeloDuplaConta = 1 THEN NULL  
-         ELSE (ISNULL(L.TotalCredito,0) - (ISNULL(L.TotalDebito,0) * -1)) END AS DiferencaDebitoCredito,  
-    CASE  
-        WHEN L.TemModeloDuplaConta = 1 THEN CASE WHEN L.QtdLinhasContaUnica > 0 THEN 1 ELSE 0 END  
-        ELSE CASE WHEN ISNULL(L.TotalCredito,0) <> (ISNULL(L.TotalDebito,0) * -1) THEN 1 ELSE 0 END  
-    END                                                              AS FlagDivergenciaDebCred,  
-    ISNULL(CC.FlagCCForaPadrao, 0)                                 AS FlagCCForaPadrao,  
-    CC.DetalheOrigensCC,  
-    0                                                               AS FlagSemFichaFinanceira,  -- crítica desativada em 01/12/2026  
-    FA.ValorTotalFicha,  
-    FA.ValorLiquidoFicha,  
-    CASE WHEN FA.NUMEMP IS NOT NULL THEN L.ValorTotalLote - FA.ValorTotalFicha END AS DifValorLoteFicha,  
-    0                                                               AS FlagSemLoteContabil,  
-    CAST(NULL AS VARCHAR(MAX))                                     AS CLCsSemLoteContabil,  
-    CAST(NULL AS INT)                                              AS QtdCLCsSemLote,  
-    CAST(NULL AS DECIMAL(18,2))                                    AS ValorCLCsSemLote,  
-    0                                                               AS FlagValorCLCDivergente,  
-    CAST(NULL AS VARCHAR(MAX))                                     AS DetalheCLCsValorDivergente,  
-    CAST(NULL AS INT)                                              AS QtdCLCsValorDivergente,  
-    CAST(NULL AS DECIMAL(18,2))                                    AS ValorFichaCLCsDivergentes,  
-    CAST(NULL AS DECIMAL(18,2))                                    AS ValorLoteCLCsDivergentes,  
-    CAST(NULL AS DECIMAL(18,2))                                    AS DifValorCLCs,  
-    CASE WHEN PR.NUMEMP IS NULL AND Exc.ExcecaoProvisao = 0 THEN 1 ELSE 0 END AS FlagSemProvisaoNaCompetencia,  
-    CASE WHEN ESC.NUMEMP IS NOT NULL THEN 1 ELSE 0 END           AS FlagEventoSemPlanoContas,  
-    ESC.DetalheEventoSemConta,  
-    CASE WHEN LEG.NUMEMP IS NOT NULL THEN 1 ELSE 0 END             AS FlagSemCRLegado,  
-    LEG.CCUsSemCRLegado,  
-    'LOTE'                                                          AS OrigemRegistro,  
-    STUFF(  
-        CASE  
-            WHEN L.TemModeloDuplaConta = 1 AND L.QtdLinhasContaUnica > 0  
-                THEN ',Linha de Lote com Conta Débito/Crédito Incompleta (CLC: ' + L.CLCsContaIncompleta + ')'  
-            WHEN L.TemModeloDuplaConta = 0 AND ISNULL(L.TotalCredito,0) <> (ISNULL(L.TotalDebito,0) * -1)  
-                THEN ',Diferença Débito/Crédito'  
-            ELSE ''  
-        END +  
-        CASE WHEN ISNULL(CC.FlagCCForaPadrao,0) = 1 THEN ',Centro de Custo Fora do Padrão' ELSE '' END +  
-        CASE WHEN PR.NUMEMP IS NULL AND Exc.ExcecaoProvisao = 0  
-             THEN ',' + SP.FraseSemProvisao ELSE '' END +  
-        CASE WHEN ESC.NUMEMP IS NOT NULL THEN ',Evento sem Plano de Contas' ELSE '' END +  
-        CASE WHEN LEG.NUMEMP IS NOT NULL  
-             THEN ',Falta CR do Legado no Centro de Custo MB (CCU: ' + LEG.CCUsSemCRLegado + ')' ELSE '' END  
-    , 1, 1, '')                                                     AS TipoCritica,  
-    CASE  
-        WHEN (L.TemModeloDuplaConta = 1 AND L.QtdLinhasContaUnica > 0)  
-          OR (L.TemModeloDuplaConta = 0 AND ISNULL(L.TotalCredito,0) <> (ISNULL(L.TotalDebito,0) * -1))  
-          OR ISNULL(CC.FlagCCForaPadrao,0) = 1  
-          OR (PR.NUMEMP IS NULL AND Exc.ExcecaoProvisao = 0)  
-          OR ESC.NUMEMP IS NOT NULL  
-          OR LEG.NUMEMP IS NOT NULL  
-        THEN 'DIVERGENTE' ELSE 'OK'  
-    END                                                             AS StatusGeral  
-FROM LoteAgg L  
-LEFT JOIN dbo.R030FIL FIL ON FIL.NUMEMP = L.NUMEMP AND FIL.CODFIL = L.CODFIL  
-LEFT JOIN dbo.R034FUN FUN ON FUN.NUMEMP = L.NUMEMP AND FUN.TIPCOL = L.TIPCOL AND FUN.NUMCAD = L.NUMCAD  
-LEFT JOIN r996lsf TPC ON TPC.lstnam = 'ltipcon' AND TPC.keynam = FUN.TIPCON  
-LEFT JOIN FichaAgg FA ON FA.NUMEMP = L.NUMEMP AND FA.TIPCOL = L.TIPCOL AND FA.NUMCAD = L.NUMCAD AND FA.CODCAL = L.CODCAL  
-LEFT JOIN CCCriticaAgg CC ON CC.NUMEMP = L.NUMEMP AND CC.TIPCOL = L.TIPCOL AND CC.NUMCAD = L.NUMCAD  
-LEFT JOIN ProvisaoPorCompetencia PR ON PR.NUMEMP = L.NUMEMP AND PR.TIPCOL = L.TIPCOL AND PR.NUMCAD = L.NUMCAD AND PR.MesAno = L.Competencia  
-LEFT JOIN EventosSemContaAgg ESC ON ESC.NUMEMP = L.NUMEMP AND ESC.TIPCOL = L.TIPCOL AND ESC.NUMCAD = L.NUMCAD AND ESC.CODCAL = L.CODCAL  
-LEFT JOIN CCUSemLegadoAgg LEG ON LEG.NUMEMP = L.NUMEMP AND LEG.CODFIL = L.CODFIL AND LEG.CODCAL = L.CODCAL  
-                             AND LEG.DATLAN = L.DATLAN AND LEG.TIPCOL = L.TIPCOL AND LEG.NUMCAD = L.NUMCAD  
-OUTER APPLY (  
-    SELECT TOP (1) AFA.SITAFA, AFA.DATAFA, AFA.DATTER  
-    FROM dbo.R038AFA AFA  
-    WHERE AFA.NUMEMP = L.NUMEMP AND AFA.TIPCOL = L.TIPCOL AND AFA.NUMCAD = L.NUMCAD  
-      AND AFA.DATAFA <= EOMONTH(L.Competencia)  
-      AND (AFA.DATTER >= L.Competencia OR AFA.DATTER = '1900-12-31')  
-    ORDER BY AFA.DATAFA DESC  
-) AfastComp  
-LEFT JOIN dbo.R010SIT SITC ON SITC.CODSIT = AfastComp.SITAFA  
-OUTER APPLY (  
-    SELECT  
-        CASE WHEN FUN.DATADM >= L.Competencia AND FUN.DATADM <= EOMONTH(L.Competencia)  
-             THEN 30 - (CASE WHEN DAY(FUN.DATADM) > 30 THEN 30 ELSE DAY(FUN.DATADM) END) + 1  
-        END AS DiasTrabalhadosComercial  
-) Adm  
-OUTER APPLY (  
-    SELECT CASE WHEN  
-            (Adm.DiasTrabalhadosComercial IS NOT NULL AND Adm.DiasTrabalhadosComercial < 15)  
-         OR (SITC.DESSIT LIKE N'%AUX%LIO%DOEN%')  
-         OR (SITC.DESSIT LIKE N'%SUSPENS%CONTRAT%')  
-        THEN 1 ELSE 0 END AS ExcecaoProvisao  
-) Exc  
-OUTER APPLY (  
-    SELECT CASE  
-        WHEN PR.NUMEMP IS NULL AND Exc.ExcecaoProvisao = 0 AND AfastComp.SITAFA IS NOT NULL AND AfastComp.SITAFA <> 1  
-            THEN CONCAT('Sem Provisão na Competência (Situação: ', ISNULL(SITC.DESSIT,'Não Identificada'), ')')  
-        WHEN PR.NUMEMP IS NULL AND Exc.ExcecaoProvisao = 0  
-            THEN 'Sem Provisão na Competência'  
-        ELSE NULL  
-    END AS FraseSemProvisao  
-) SP  
-  
-UNION ALL  
-  
--- Conferência ficha x lote por CLC: CLC do evento sem lançamento no lote  
--- e/ou CLC com valor divergente entre ficha e lote (tolerância 0,01).  
--- As demais críticas (CC, provisão, evento sem conta) só entram aqui quando  
--- o CODCAL não tem nenhum lançamento no lote; se tiver, já aparecem no ramo LOTE.  
-SELECT  
-    K.NUMEMP,  
-    CASE K.NUMEMP WHEN 1 THEN 'ABEC' WHEN 2 THEN 'SOME' WHEN 3 THEN 'UBEE' WHEN 4 THEN 'UNBEC'  
-         ELSE CAST(K.NUMEMP AS VARCHAR(10)) END                     AS Mantenedora,  
-    FUN.CODFIL,  
-    FIL.NOMFIL,  
-    K.CODCAL,  
-    K.Competencia,  
-    CAST(NULL AS DATETIME)                                         AS DATLAN,  
-    K.TIPCOL,  
-    K.NUMCAD,  
-    FUN.NOMFUN,  
-    FUN.TIPCON,  
-    TPC.valkey                                                       AS DESCR_TIPCON,  
-    FUN.DATADM                                                      AS DataAdmissao,  
-    CASE WHEN FUN.SITAFA IN (7,17) AND FUN.DATAFA <= EOMONTH(K.Competencia)  
-         THEN FUN.DATAFA END                                        AS DataDesligamento,  
-    AfastComp.SITAFA                                                 AS CodSituacaoNaCompetencia,  
-    SITC.DESSIT                                                      AS SituacaoNaCompetencia,  
-    AfastComp.DATAFA                                                 AS DataInicioAfastamentoCompetencia,  
-    AfastComp.DATTER                                                 AS DataFimAfastamentoCompetencia,  
-    Adm.DiasTrabalhadosComercial,  
-    CAST(NULL AS INT)                                              AS QtdLancamentos,  
-    CAST(NULL AS DECIMAL(18,2))                                    AS ValorTotalLote,  
-    CAST(NULL AS DECIMAL(18,2))                                    AS TotalDebito,  
-    CAST(NULL AS DECIMAL(18,2))                                    AS TotalCredito,  
-    CAST(NULL AS INT)                                              AS TemModeloDuplaConta,  
-    CAST(NULL AS VARCHAR(MAX))                                     AS CLCsContaIncompleta,  
-    CAST(NULL AS DECIMAL(18,2))                                    AS DiferencaDebitoCredito,  
-    0                                                               AS FlagDivergenciaDebCred,  
-    CASE WHEN LC.NUMEMP IS NULL THEN ISNULL(CC.FlagCCForaPadrao, 0) ELSE 0 END AS FlagCCForaPadrao,  
-    CASE WHEN LC.NUMEMP IS NULL THEN CC.DetalheOrigensCC END        AS DetalheOrigensCC,  
-    0                                                               AS FlagSemFichaFinanceira,  
-    FA.ValorTotalFicha,  
-    FA.ValorLiquidoFicha,  
-    CAST(NULL AS DECIMAL(18,2))                                    AS DifValorLoteFicha,  
-    CASE WHEN FSL.NUMEMP IS NOT NULL THEN 1 ELSE 0 END             AS FlagSemLoteContabil,  
-    FSL.CLCsSemLoteContabil,  
-    FSL.QtdCLCsSemLote,  
-    FSL.ValorCLCsSemLote,  
-    CASE WHEN VD.NUMEMP IS NOT NULL THEN 1 ELSE 0 END              AS FlagValorCLCDivergente,  
-    VD.DetalheCLCsValorDivergente,  
-    VD.QtdCLCsValorDivergente,  
-    VD.ValorFichaCLCsDivergentes,  
-    VD.ValorLoteCLCsDivergentes,  
-    VD.DifValorCLCs,  
-    CASE WHEN LC.NUMEMP IS NULL AND PR.NUMEMP IS NULL AND Exc.ExcecaoProvisao = 0  
-         THEN 1 ELSE 0 END                                          AS FlagSemProvisaoNaCompetencia,  
-    CASE WHEN LC.NUMEMP IS NULL AND ESC.NUMEMP IS NOT NULL THEN 1 ELSE 0 END AS FlagEventoSemPlanoContas,  
-    CASE WHEN LC.NUMEMP IS NULL THEN ESC.DetalheEventoSemConta END  AS DetalheEventoSemConta,  
-    0                                                               AS FlagSemCRLegado,  
-    CAST(NULL AS VARCHAR(MAX))                                     AS CCUsSemCRLegado,  
-    'FICHA'                                                         AS OrigemRegistro,  
-    STUFF(  
-        CASE WHEN FSL.NUMEMP IS NOT NULL  
-             THEN ',CLC na Ficha Financeira sem Lançamento no Lote Contábil (CLC: ' + FSL.CLCsSemLoteContabil + ')'  
-             ELSE '' END +  
-        CASE WHEN VD.NUMEMP IS NOT NULL  
-      THEN ',Valor do CLC divergente entre Ficha e Lote (' + VD.DetalheCLCsValorDivergente + ')'  
-             ELSE '' END +  
-        CASE WHEN LC.NUMEMP IS NULL AND ISNULL(CC.FlagCCForaPadrao,0) = 1  
-             THEN ',Centro de Custo Fora do Padrão' ELSE '' END +  
-        CASE WHEN LC.NUMEMP IS NULL AND PR.NUMEMP IS NULL AND Exc.ExcecaoProvisao = 0  
-             THEN ',' + SP.FraseSemProvisao ELSE '' END +  
-        CASE WHEN LC.NUMEMP IS NULL AND ESC.NUMEMP IS NOT NULL  
-             THEN ',Evento sem Plano de Contas' ELSE '' END  
-    , 1, 1, '')                                                     AS TipoCritica,  
-    'DIVERGENTE'                                                    AS StatusGeral  
-FROM ConfCLCKeys K  
-LEFT JOIN FichaSemLoteAgg FSL ON FSL.NUMEMP = K.NUMEMP AND FSL.TIPCOL = K.TIPCOL AND FSL.NUMCAD = K.NUMCAD AND FSL.CODCAL = K.CODCAL  
-LEFT JOIN ValorDivAgg VD ON VD.NUMEMP = K.NUMEMP AND VD.TIPCOL = K.TIPCOL AND VD.NUMCAD = K.NUMCAD AND VD.CODCAL = K.CODCAL  
-LEFT JOIN FichaAgg FA ON FA.NUMEMP = K.NUMEMP AND FA.TIPCOL = K.TIPCOL AND FA.NUMCAD = K.NUMCAD AND FA.CODCAL = K.CODCAL  
-LEFT JOIN LoteCodcal LC ON LC.NUMEMP = K.NUMEMP AND LC.TIPCOL = K.TIPCOL AND LC.NUMCAD = K.NUMCAD AND LC.CODCAL = K.CODCAL  
-LEFT JOIN dbo.R034FUN FUN ON FUN.NUMEMP = K.NUMEMP AND FUN.TIPCOL = K.TIPCOL AND FUN.NUMCAD = K.NUMCAD  
-LEFT JOIN r996lsf TPC ON TPC.lstnam = 'ltipcon' AND TPC.keynam = FUN.TIPCON  
-LEFT JOIN dbo.R030FIL FIL ON FIL.NUMEMP = K.NUMEMP AND FIL.CODFIL = FUN.CODFIL  
-LEFT JOIN CCCriticaAgg CC ON CC.NUMEMP = K.NUMEMP AND CC.TIPCOL = K.TIPCOL AND CC.NUMCAD = K.NUMCAD  
-LEFT JOIN ProvisaoPorCompetencia PR ON PR.NUMEMP = K.NUMEMP AND PR.TIPCOL = K.TIPCOL AND PR.NUMCAD = K.NUMCAD AND PR.MesAno = K.Competencia  
-LEFT JOIN EventosSemContaAgg ESC ON ESC.NUMEMP = K.NUMEMP AND ESC.TIPCOL = K.TIPCOL AND ESC.NUMCAD = K.NUMCAD AND ESC.CODCAL = K.CODCAL  
-OUTER APPLY (  
-    SELECT TOP (1) AFA.SITAFA, AFA.DATAFA, AFA.DATTER  
-    FROM dbo.R038AFA AFA  
-    WHERE AFA.NUMEMP = K.NUMEMP AND AFA.TIPCOL = K.TIPCOL AND AFA.NUMCAD = K.NUMCAD  
-      AND AFA.DATAFA <= EOMONTH(K.Competencia)  
-      AND (AFA.DATTER >= K.Competencia OR AFA.DATTER = '1900-12-31')  
-    ORDER BY AFA.DATAFA DESC  
-) AfastComp  
-LEFT JOIN dbo.R010SIT SITC ON SITC.CODSIT = AfastComp.SITAFA  
-OUTER APPLY (  
-    SELECT  
-        CASE WHEN FUN.DATADM >= K.Competencia AND FUN.DATADM <= EOMONTH(K.Competencia)  
-             THEN 30 - (CASE WHEN DAY(FUN.DATADM) > 30 THEN 30 ELSE DAY(FUN.DATADM) END) + 1  
-        END AS DiasTrabalhadosComercial  
-) Adm  
-OUTER APPLY (  
-    SELECT CASE WHEN  
-            (Adm.DiasTrabalhadosComercial IS NOT NULL AND Adm.DiasTrabalhadosComercial < 15)  
-         OR (SITC.DESSIT LIKE N'%AUX%LIO%DOEN%')  
-         OR (SITC.DESSIT LIKE N'%SUSPENS%CONTRAT%')  
-        THEN 1 ELSE 0 END AS ExcecaoProvisao  
-) Exc  
-OUTER APPLY (  
-    SELECT CASE  
-        WHEN PR.NUMEMP IS NULL AND Exc.ExcecaoProvisao = 0 AND AfastComp.SITAFA IS NOT NULL AND AfastComp.SITAFA <> 1  
-            THEN CONCAT('Sem Provisão na Competência (Situação: ', ISNULL(SITC.DESSIT,'Não Identificada'), ')')  
-        WHEN PR.NUMEMP IS NULL AND Exc.ExcecaoProvisao = 0  
-            THEN 'Sem Provisão na Competência'  
-        ELSE NULL  
-    END AS FraseSemProvisao  
-) SP
+    C.CODCAL,  
+    C.Competencia,  
+    C.DATLAN,  
+    C.TIPCOL,  
+    C.NUMCAD,  
+    C.NOMFUN,  
+    C.TIPCON,  
+    C.DESCR_TIPCON,  
+    C.DATADM                                                           AS DataAdmissao,  
+    CASE WHEN C.SITAFA IN (7,17) AND C.DATAFA <= EOMONTH(C.Competencia)  
+         THEN C.DATAFA END                                             AS DataDesligamento,  
+    C.CodSituacaoNaCompetencia,  
+    C.SituacaoNaCompetencia,  
+    C.DataInicioAfastamentoCompetencia,  
+    C.DataFimAfastamentoCompetencia,  
+    C.DiasTrabalhadosComercial,  
+    CASE WHEN C.TemLote = 1 THEN C.QtdA END                            AS QtdLancamentos,  
+    CASE WHEN C.TemLote = 1 THEN C.ValorA END              AS ValorTotalLote,  
+    CASE WHEN C.TemLote = 1 THEN C.DebA END                            AS TotalDebito,  
+    CASE WHEN C.TemLote = 1 THEN C.CredA END                           AS TotalCredito,  
+    CASE WHEN C.TemLote = 1 THEN C.DuplaA END                          AS TemModeloDuplaConta,  
+    CAST(LEFT(CASE WHEN C.FlagContaIncompleta = 1 THEN C.CLCsIncompletas END, 250)  
+         AS VARCHAR(250))                                              AS CLCsContaIncompleta,  
+    CASE WHEN C.TemLote = 1 AND C.DuplaA = 0  
+         THEN ISNULL(C.CredA, 0) - (ISNULL(C.DebA, 0) * -1) END        AS DiferencaDebitoCredito,  
+    CASE WHEN C.FlagContaIncompleta = 1 OR C.FlagDifDebCred = 1  
+         THEN 1 ELSE 0 END                                             AS FlagDivergenciaDebCred,  
+    ISNULL(C.FlagCCForaPadrao, 0)                                      AS FlagCCForaPadrao,  
+    CAST(LEFT(C.DetalheOrigensCC, 500) AS VARCHAR(500))                AS DetalheOrigensCC,  
+    0                                                                  AS FlagSemFichaFinanceira,  
+    C.ValorTotalFicha,  
+    C.ValorLiquidoFicha,  
+    CASE WHEN C.TemLote = 1 AND C.ValorTotalFicha IS NOT NULL  
+         THEN C.ValorA - C.ValorTotalFicha END                         AS DifValorLoteFicha,  
+    C.FlagSemLote                                                      AS FlagSemLoteContabil,  
+    CAST(LEFT(C.CLCsSemLoteContabil, 250) AS VARCHAR(250))             AS CLCsSemLoteContabil,  
+    CAST(LEFT(C.DetalheEventosSemLote, 500) AS VARCHAR(500))           AS DetalheEventosSemLote,  
+    NULLIF(C.QtdCLCsSemLote, 0)                                        AS QtdCLCsSemLote,  
+    C.ValorCLCsSemLote,  
+    C.FlagValorDiv                                                     AS FlagValorCLCDivergente,  
+    CAST(LEFT(C.DetalheCLCsValorDivergente, 500) AS VARCHAR(500))      AS DetalheCLCsValorDivergente,  
+    NULLIF(C.QtdCLCsValorDivergente, 0)                                AS QtdCLCsValorDivergente,  
+    C.ValorFichaCLCsDivergentes,  
+    C.ValorLoteCLCsDivergentes,  
+    C.DifValorCLCs,  
+    C.FlagSemProvisao                                                  AS FlagSemProvisaoNaCompetencia,  
+    C.FlagSemPlanoContas                                               AS FlagEventoSemPlanoContas,  
+    CAST(LEFT(C.DetalheEventoSemConta, 500) AS VARCHAR(500))           AS DetalheEventoSemConta,  
+    C.FlagLegado                                                       AS FlagSemCRLegado,  
+    CAST(LEFT(CASE WHEN C.FlagLegado = 1 THEN C.CCUsLegado END, 250)  
+         AS VARCHAR(250))                                              AS CCUsSemCRLegado,  
+    CAST(CASE WHEN C.TemLote = 1 AND C.TemFicha = 1 THEN 'LOTE E FICHA'  
+              WHEN C.TemLote = 1 THEN 'LOTE'  
+              ELSE 'FICHA' END AS VARCHAR(12))                         AS OrigemRegistro,  
+    CAST(LEFT(C.TipoCritica, 500) AS VARCHAR(500))                     AS TipoCritica,  
+    CAST(CASE WHEN C.TipoCritica IS NULL OR C.TipoCritica = ''  
+              THEN 'OK' ELSE 'DIVERGENTE' END AS VARCHAR(10))          AS StatusGeral  
+FROM Critica C  
+LEFT JOIN dbo.R030FIL FIL ON FIL.NUMEMP = C.NUMEMP AND FIL.CODFIL = C.CODFIL
